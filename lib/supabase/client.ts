@@ -1,6 +1,7 @@
 import { createBrowserClient } from "@supabase/ssr";
+import type { SupabaseClient } from "@supabase/supabase-js";
 
-let client: ReturnType<typeof createBrowserClient> | undefined;
+let client: SupabaseClient | undefined;
 
 export function getSupabaseBrowserClient() {
   client ??= createBrowserClient(

@@ -140,7 +140,7 @@ export default function DocumentsPage() {
                 href={`/documents/${doc.id}`}
                 className="flex items-center justify-between gap-4 px-4 py-3 hover:bg-background"
               >
-                <span className="truncate font-medium">{doc.title}</span>
+                <span className="truncate font-medium">{doc.title || "Untitled document"}</span>
                 <span className="flex shrink-0 items-center gap-3 text-xs text-muted">
                   {doc.owner_id !== state.userId && (
                     <span className="rounded-full border border-line px-2 py-0.5">Shared with you</span>
