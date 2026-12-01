@@ -1,16 +1,17 @@
 # SyncSpace
 
-A small real-time document editor. Signed-in users create documents, edit them with someone else, and see those edits without refreshing.
+A small real-time collaborative document editor built with Next.js and Supabase. Signed-in users create documents, share them, and edit them together: an edit in one browser session appears in the other without refreshing.
 
 ## Features
 
 - Email and password sign-up and sign-in (Supabase Auth)
-- Document list for documents you own or that were shared with you
-- Create, open, and edit a document
-- Live text sync over a private Supabase Realtime channel (Broadcast)
-- Presence labels for other people in the same document
-- Debounced save to Postgres, so a refresh still shows the latest saved text
-- Row Level Security so another account cannot open a private document by guessing its id
+- Document list showing documents you own and documents shared with you
+- Create, rename, and edit documents in a plain textarea
+- Live sync over a private Supabase Realtime channel (Broadcast)
+- Presence labels showing who else is viewing the document
+- Debounced save to Postgres, so a refresh still shows the latest text
+- Sharing by email, with editor and viewer roles
+- Row Level Security, so another account cannot open a private document by guessing its id
 
 ## Setup
 
@@ -20,20 +21,22 @@ A small real-time document editor. Signed-in users create documents, edit them w
    npm install
    ```
 
-2. Copy `.env.local.example` to `.env.local`.
+2. Create `.env.local` in the project root with the values from the Supabase dashboard (Project Settings → API Keys, and the Project URL from the Connect dialog):
 
-   - `NEXT_PUBLIC_SUPABASE_URL` — project URL
-   - `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` — publishable key, or `NEXT_PUBLIC_SUPABASE_ANON_KEY` if you use the legacy anon key
+   ```bash
+   NEXT_PUBLIC_SUPABASE_URL=https://<project-ref>.supabase.co
+   NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=sb_publishable_...
+   ```
 
-   The app checks the publishable key first, then the anon key. Do not put the service-role or secret key in either variable. `.env.local` is gitignored.
+   Use the publishable key only. Never put the secret or service-role key in this file. `.env.local` is gitignored.
 
-3. In the Supabase SQL editor for the project in `.env.local`, run:
+3. In the Supabase SQL editor, run the whole of:
 
-   `supabase/migrations/20260330100000_syncspace_schema.sql`
+   `supabase/migrations/20261201000000_init_syncspace.sql`
 
-   That project does not have `public.documents` yet. The script creates the tables, row level security, Realtime channel policies, and `share_document`. If you run it again, it replaces the SyncSpace policies named in the file.
+   It creates the tables, the row level security policies, the sharing functions, and the Realtime channel policies.
 
-4. In Authentication → Providers, enable Email. For a local demo, turn off “Confirm email” so sign-up returns a session immediately.
+4. In Authentication → Sign In / Providers → Email, turn off **Confirm email** so sign-up returns a session immediately. Leave it on and the sign-up page will ask the user to confirm by email instead.
 
 5. Start the app.
 
@@ -46,61 +49,68 @@ A small real-time document editor. Signed-in users create documents, edit them w
 ## How to try two people
 
 1. Sign up as user A and create a document.
-2. In a second browser profile, sign up as user B.
-3. As A, share the document with B’s email. B should see it in the document list and can edit it.
-4. Type in one window. The other window updates without a refresh.
-5. Refresh either window. The text should match what was saved.
-6. While signed in as B, open a document id that B was not given. The page should say the document is not available. The same request against the API returns no row because of RLS.
+2. In a second browser profile (or an incognito window), sign up as user B.
+3. As A, scroll to the Share section and share the document with B's email, choosing "Can edit".
+4. As B, refresh the document list. The document appears marked "Shared with you".
+5. Type in one window. The other updates without a refresh, and both names appear under "Viewing now".
+6. Refresh either window. The text should match what was saved.
+7. Sign in as a third user and paste the document's URL. The page says "Document not found", because row level security returns no row.
 
-The same account in two windows also syncs. That is enough to see live updates before you share with a second account.
+The same account in two windows also syncs, which is enough to see live updates before sharing with a second account.
 
 ## Architecture
 
 ```text
 Keystroke → React state
-         → Realtime Broadcast on private channel doc:<id>   (other sessions)
-         → debounced UPDATE of documents                     (Postgres, ~600ms)
+         → Realtime Broadcast on private channel document:<id>   (other sessions, instant)
+         → debounced UPDATE of documents                          (Postgres, 800ms after typing stops)
 
-Channel joins again (including after a reconnect)
-         → SELECT the row and apply it if this client has no unsaved typing
+Channel reports SUBSCRIBED (first join and every reconnect)
+         → push unsaved local edits, or reload the saved row
+         → ask peers for any edits they have not saved yet
 ```
 
-- **Live path.** Broadcast on `doc:<uuid>` with `private: true` and `broadcast.self = false`. Realtime RLS allows a read-capable user to join, and only an owner or editor to publish edits. Presence uses the same channel.
-- **Durable path.** Title and content are written to `documents` after 600ms, and again on blur or when the page is hidden. The `updated_at` trigger bumps the timestamp. `owner_id` cannot be changed by an update.
-- **Catch-up.** Broadcast is ephemeral. When the channel reports `SUBSCRIBED`, the client reads the row from Postgres so a missed message or a reconnect does not leave the editor stale. Unsaved local typing is kept until that client’s own save finishes.
-- **Conflicts.** Last write wins on the whole title and content strings. Two people typing at once can overwrite each other. There is no CRDT.
+- **Live path.** Each document has one Realtime channel named `document:<uuid>`, joined with `private: true` and `broadcast.self = false`. Policies on `realtime.messages` let anyone who can read the document receive messages, and only an owner or editor broadcast edits. Presence uses the same channel.
+- **Durable path.** Title and content are written to `documents` 800ms after the last keystroke, and again when the page is hidden or the component unmounts. A `before update` trigger refreshes `updated_at` and keeps `owner_id` and `created_at` from being changed.
+- **Catch-up.** Broadcast is ephemeral, so a client that was disconnected would miss edits. On every `SUBSCRIBED`, the client reloads the saved row unless it has unsaved typing of its own, and it asks other clients to resend anything they have not saved yet. That covers edits made during the gap that are not in the database yet.
+- **Conflicts.** Last write wins on the whole title and content strings. Two people typing at the same time can overwrite each other's characters. There is no CRDT.
 
 ## Security
 
-- RLS is enabled on `documents` and `document_members`.
-- Select: owner or member. Update: owner or editor. Insert: `owner_id` must be `auth.uid()`.
-- `share_document` is `security definer`, checks `auth.uid()`, and only the owner can insert an editor by email.
+- Row level security is enabled on `documents` and `document_members`, and the `anon` role has no grants on either table.
+- Select: owner or member. Update: owner or editor. Delete: owner only. Insert: `owner_id` must be `auth.uid()`.
+- The access checks live in `SECURITY DEFINER` functions in a `private` schema that is not exposed to the API, which avoids infinite recursion between the two tables' policies.
+- `share_document` and `list_document_members` are `SECURITY DEFINER` so they can resolve emails in `auth.users`. Both check `auth.uid()` themselves, and only the owner can share.
 - The browser uses the publishable key. The service role is not in client code.
-- `proxy.ts` refreshes the auth session with `getClaims()` and sends anonymous visitors from `/documents` to `/login`.
+- `proxy.ts` refreshes the auth session with `getClaims()` and sends signed-out visitors to `/login`. This is a convenience redirect; the policies are what protect the data.
 
 ## Known limits
 
 - Plain textarea, not rich text
-- No comments, history, or offline editing
-- Sharing is invite-by-email as an editor, not a full permissions UI
-- Simultaneous typing is last-write-wins
-- A keystroke in the last fraction of a second can be lost if the tab is killed before the debounced save runs
+- No comments, version history, or offline editing
+- Sharing is invite-by-email, and the other person must already have an account
+- Simultaneous typing is last-write-wins; a CRDT such as Yjs would be the next step
+- Every keystroke broadcasts the full document text, which is fine for small documents
+- Revoking someone's access takes effect for live updates only when their connection drops; they can no longer save
+- Typing in the last fraction of a second can be lost if the tab is killed before the debounced save runs
 
 ## Layout
 
 | Path | Purpose |
 | --- | --- |
-| `supabase/migrations/20260330100000_syncspace_schema.sql` | Tables, RLS, Realtime policies |
-| `lib/supabase/` | Browser client, server client, session proxy |
+| `supabase/migrations/20261201000000_init_syncspace.sql` | Tables, RLS, sharing functions, Realtime policies |
+| `lib/supabase/client.ts` | Shared browser Supabase client |
+| `lib/types.ts` | Document types and display-name helper |
 | `proxy.ts` | Session refresh and route guard |
-| `app/login/page.tsx` | Sign in |
-| `app/signup/page.tsx` | Create an account |
+| `app/login/page.tsx` | Sign in and sign up |
 | `app/documents/page.tsx` | Document list and create |
-| `components/CollaborativeEditor.tsx` | Editor, broadcast, save, presence |
+| `app/documents/[id]/page.tsx` | Editor route |
+| `app/documents/[id]/document-editor.tsx` | Editor, broadcast, save, presence, catch-up |
+| `app/documents/[id]/share-panel.tsx` | Share by email, list and remove members |
 
 ## Walkthrough
 
-1. Auth cookies are refreshed in the proxy. Pages read the user with `getClaims()`, then query Postgres. RLS, not the page, decides which rows come back.
-2. The editor keeps React state for instant typing, broadcasts that state to the private channel, and saves the same string after a short debounce.
-3. The other session applies the broadcast. On subscribe, and again after a dropped connection, it reloads the saved row.
-4. Two people typing at once: the later broadcast and the later `UPDATE` win. A CRDT such as Yjs would be the next step if overlapping edits need to merge.
+1. Auth cookies are refreshed in the proxy. The pages read the user with `getUser()`, then query Postgres. Row level security, not the page, decides which rows come back, so a guessed document id returns nothing.
+2. The editor keeps React state for instant typing, broadcasts that state on the private channel, and saves the same string after a short debounce.
+3. The other session applies the broadcast and shifts the caret so the cursor does not jump. On subscribe, and again after a dropped connection, it reloads the saved row and asks peers for anything not saved yet.
+4. Two people typing at once: the later broadcast and the later `UPDATE` win. A CRDT such as Yjs would merge overlapping edits instead of replacing them.
